@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from dotenv import load_dotenv
+from typing import Literal
 
 load_dotenv()
 
@@ -33,6 +34,7 @@ class TaskDB(Base):
     owner = Column(String)
     priority = Column(String)
     status = Column(String, default="Pending")
+    confidence_score = Column(Integer, default=100)
 
 Base.metadata.create_all(bind=engine)
 
@@ -40,8 +42,8 @@ class TextExtract(BaseModel):
     task_description: str = Field(description="The core action item extracted from the notes")
     due_date: str = Field(description="If present then provided deadline or else None")
     owner: str = Field(description="Who is the task assigned to")
-    priority: str = Field(description="The priority of the project according to the weightage provided in the notes or else None")
-
+    priority: Literal["High", "Medium", "Low"] = Field(description="The priority of the project according to the weightage provided in the notes or else None")
+    confidence_score: int = Field(description="Rate from 1 to 100 how explicitly clear and certain this task was in the text. 100 is perfectly clear, 50 is heavily inferred or ambiguous.")
 class NotesInput(BaseModel):
     notes: str
 
@@ -64,8 +66,20 @@ def get_db():
 @app.post("/process")
 def process_notes(input: NotesInput, db: Session = Depends(get_db)):
     """Take the notes from the user and send it to Gemini-2.5-Flash to extract tasks"""
-    prompt = f"Analyze the following meeting notes and extract all actionable tasks: \n\n{input.notes}"
-    
+    prompt = f"""
+    You are an expert AI Project Manager. Analyze the following meeting notes and extract all actionable tasks.
+
+    STRICT EXTRACTION RULES:
+    1. Only extract actual actionable tasks. Ignore casual conversation or non-actionable statements.
+    2. For 'priority', you MUST map the sentiment to exactly "High", "Medium", or "Low". 
+       - If it sounds urgent (e.g., 'ASAP', 'immediately', 'critical', 'needs to be done now'), map it to "High".
+       - If it is casual (e.g., 'whenever', 'no rush', 'if you have time'), map it to "Low".
+       - If priority is entirely unstated or ambiguous, you must default to "Medium".
+    3. If the owner is not explicitly stated, use "Unassigned".
+
+    MEETING NOTES:
+    {input.notes}
+    """    
     try:
         response = client.models.generate_content(
             model="gemini-2.5-flash",
@@ -87,6 +101,7 @@ def process_notes(input: NotesInput, db: Session = Depends(get_db)):
                 owner=taskdata.owner,
                 priority=taskdata.priority,
                 status="Pending",
+                confidence_score=taskdata.confidence_score
             )
             db.add(new_task)
             saved_tasks.append(new_task)
@@ -100,7 +115,7 @@ def process_notes(input: NotesInput, db: Session = Depends(get_db)):
 @app.get("/tasks")
 def get_tasks(db: Session = Depends(get_db)):
     """Fetch all the tasks stored in database"""
-    tasks = db.query(TaskDB).all()
+    tasks = db.query(TaskDB).order_by(TaskDB.id.asc()).all()
     return tasks
 
 @app.put("/tasks/{task_id}")
@@ -118,3 +133,16 @@ def update_task(task_id:int, task_update: TaskUpdate, db:Session=Depends(get_db)
     db.refresh(db_task)
 
     return {"message":"Task updated successfully!", "task":db_task}
+
+@app.delete("/tasks/{task_id}")
+def delete_task(task_id: int, db: Session = Depends(get_db)):
+    """Deletes a task from the database."""
+    
+    db_task = db.query(TaskDB).filter(TaskDB.id == task_id).first()
+    if not db_task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    
+    db.delete(db_task)
+    db.commit()
+    
+    return {"message": "Task deleted successfully!"}
